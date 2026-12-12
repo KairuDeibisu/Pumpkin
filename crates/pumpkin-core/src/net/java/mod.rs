@@ -72,7 +72,7 @@ pub mod versions;
 pub use chunk_data::{CChunkData, ChunkLightExt};
 use outgoing::{
     ChunkBatch, ChunkBatchPacket, DISCONNECT_FLUSH_TIMEOUT, OutgoingPacket, Transform, Transformed,
-    run_outgoing_packet_writer, wait_for_write,
+    reserve_bytes, run_outgoing_packet_writer, wait_for_write,
 };
 pub use versions::JavaVersions;
 
@@ -92,8 +92,7 @@ use pending::PendingConnection;
 use crate::entity::player::Player;
 use crate::net::chunk_sender::{ChunkSendOutcome, DeliveryFailure};
 use crate::net::{
-    ClientPlatform, GameProfile, MAX_PENDING_BYTES, PacketRateLimiter, PlayerConfig,
-    decrement_pending_bytes,
+    ClientPlatform, GameProfile, PacketRateLimiter, PlayerConfig, decrement_pending_bytes,
 };
 use crate::plugin::api::events::world::chunk_send::ChunkSend;
 use crate::plugin::player::player_custom_payload::PlayerCustomPayloadEvent;
@@ -516,13 +515,9 @@ impl JavaClient {
                 outcome.failed.push((pos, DeliveryFailure::Unencodable));
                 continue;
             };
-            if self
-                .send_and_wait(chunk_data, OutgoingPacket::high_priority, false)
-                .await
-            {
-                outcome.sent.push(pos);
-            } else {
-                outcome.failed.push((pos, DeliveryFailure::Deferred));
+            match self.send_tracked_chunk_packet(chunk_data).await {
+                Ok(()) => outcome.sent.push(pos),
+                Err(failure) => outcome.failed.push((pos, failure)),
             }
         }
 
@@ -545,14 +540,20 @@ impl JavaClient {
         let start = self
             .serialize_packet(&CChunkBatchStart)
             .map_err(|_| DeliveryFailure::Deferred)?;
-        match self.try_enqueue_packet_data_tracked(start, None) {
-            Enqueued::Dropped => Err(DeliveryFailure::Deferred),
-            Enqueued::Queued => Ok(()),
-            Enqueued::Tracked(written) => match written.await {
-                Ok(true) => Ok(()),
-                Ok(false) => Err(DeliveryFailure::Cancelled),
-                Err(_) => Err(DeliveryFailure::Deferred),
-            },
+        self.send_tracked_chunk_packet(start).await
+    }
+
+    async fn send_tracked_chunk_packet(&self, data: Bytes) -> Result<(), DeliveryFailure> {
+        // The center chunk needs writer confirmation even without packet handlers.
+        if self
+            .send_and_wait(data, OutgoingPacket::high_priority, false)
+            .await
+        {
+            Ok(())
+        } else if self.is_closed() {
+            Err(DeliveryFailure::Deferred)
+        } else {
+            Err(DeliveryFailure::Cancelled)
         }
     }
 
@@ -582,22 +583,7 @@ impl JavaClient {
 
     /// Adds `packet_len` to the pending bytes. `None` (and the connection closed) on overflow.
     fn reserve_bytes(&self, packet_len: usize) -> Option<usize> {
-        // Reserve first, release again if it does not fit.
-        let prev_bytes = self.pending_bytes.fetch_add(packet_len, Ordering::AcqRel);
-        let new_bytes = prev_bytes.saturating_add(packet_len);
-
-        if new_bytes > MAX_PENDING_BYTES {
-            decrement_pending_bytes(&self.pending_bytes, packet_len);
-            if !self.close_token.is_cancelled() {
-                warn!(
-                    "Client {} outbound packet buffer overflow ({} bytes > {} bytes). Closing connection.",
-                    self.id, new_bytes, MAX_PENDING_BYTES
-                );
-                self.close();
-            }
-            return None;
-        }
-        Some(packet_len)
+        reserve_bytes(&self.pending_bytes, &self.close_token, self.id, packet_len)
     }
 
     /// `PacketSentEvent` for clients the multiversion plugin admitted below
@@ -1605,19 +1591,23 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct StallChunkBatchEnd {
+    struct StallChunkBatch {
+        saw_chunk: AtomicBool,
         entered: Notify,
         resume: Notify,
     }
 
-    impl EventRwHandler<PacketSentEvent> for StallChunkBatchEnd {
+    impl EventRwHandler<PacketSentEvent> for StallChunkBatch {
         fn handle<'a>(
             &'a self,
             _server: &'a Arc<Server>,
             event: &'a mut PacketSentEvent,
         ) -> BoxFuture<'a, ()> {
             Box::pin(async move {
-                if event.packet_id == CChunkBatchEnd::to_id(CURRENT_MC_VERSION) {
+                if event.packet_id == CChunkBatchEnd::to_id(CURRENT_MC_VERSION)
+                    || (event.packet_id == CChunkData::to_id(CURRENT_MC_VERSION)
+                        && self.saw_chunk.swap(true, Ordering::Relaxed))
+                {
                     self.entered.notify_one();
                     self.resume.notified().await;
                 }
@@ -1626,36 +1616,41 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn chunk_becomes_ready_while_its_batch_end_handler_is_stalled()
+    async fn chunk_becomes_ready_while_the_next_chunk_or_batch_end_is_stalled()
     -> Result<(), Box<dyn std::error::Error>> {
         let folder = tempfile::tempdir()?;
         let server = server(&folder).await?;
         let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
         let (player, _peer) = java_sound_recipient(&server, &world, "ChunkBatchTest")?;
         let center = player.get_entity().chunk_pos.load();
-        world
-            .level
-            .loaded_chunks
-            .insert(center, ChunkData::empty_sync(center.x, center.y));
-        player.chunk_sender.lock().unwrap().enqueue_chunk(center);
+        let next = Vector2::new(center.x + 1, center.y);
+        for pos in [center, next] {
+            world
+                .level
+                .loaded_chunks
+                .insert(pos, ChunkData::empty_sync(pos.x, pos.y));
+            player.chunk_sender.lock().unwrap().enqueue_chunk(pos);
+        }
 
-        let handler = Arc::new(StallChunkBatchEnd::default());
+        let handler = Arc::new(StallChunkBatch::default());
         server
             .plugin_manager
             .register_blocking(handler.clone(), EventPriority::Normal, None);
         player.tick(&server);
 
         let deadline = Duration::from_secs(3);
-        timeout(deadline, handler.entered.notified()).await?;
-        let ready = timeout(deadline, async {
-            while !player.chunk_sender.lock().unwrap().is_chunk_ready(&center) {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await;
-        handler.resume.notify_one();
+        for pos in [center, next] {
+            timeout(deadline, handler.entered.notified()).await?;
+            let ready = timeout(deadline, async {
+                while !player.chunk_sender.lock().unwrap().is_chunk_ready(&pos) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await;
+            handler.resume.notify_one();
+            ready?;
+        }
         server.shutdown().await;
-        ready?;
         Ok(())
     }
 

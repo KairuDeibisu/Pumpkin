@@ -3688,7 +3688,8 @@ impl Player {
                         self.spawn_task(async move {
                             let mut deliveries = Vec::new();
                             let mut dropped = Vec::new();
-                            for awaiting in commit.awaiting {
+                            let mut pending = commit.awaiting.into_iter().peekable();
+                            while let Some(awaiting) = pending.next() {
                                 let key = (awaiting.position, awaiting.delivery_token);
                                 match awaiting.written.await {
                                     Ok(true) => deliveries.push(key),
@@ -3699,9 +3700,18 @@ impl Player {
                                         dropped.push((key.0, key.1, DeliveryFailure::Deferred));
                                     }
                                 }
+                                // Settle ready chunks together before waiting on another handler.
+                                if pending.peek().is_none_or(|next| next.written.is_empty()) {
+                                    let _ = Self::settle_chunk_delivery(
+                                        &world,
+                                        uuid,
+                                        &deliveries,
+                                        &dropped,
+                                    );
+                                    deliveries.clear();
+                                    dropped.clear();
+                                }
                             }
-                            let _ =
-                                Self::settle_chunk_delivery(&world, uuid, &deliveries, &dropped);
                             if let Some(end) = commit.batch_end
                                 && let Some(sender_state) = end.wait_for_unsent().await
                                 && let Some(player) = world.get_player_by_uuid(uuid)

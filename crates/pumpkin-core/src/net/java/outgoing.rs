@@ -134,7 +134,7 @@ impl ChunkBatchPacket {
                 }
                 let dropped = batch.dropped_chunks.load(Ordering::Relaxed);
                 if dropped > 0 {
-                    let end = CChunkBatchEnd::new(queued - dropped);
+                    let end = CChunkBatchEnd::new(queued.saturating_sub(dropped));
                     let Ok(updated) = serialize_packet(&end, &CURRENT_MC_VERSION) else {
                         return false;
                     };
@@ -355,25 +355,33 @@ async fn transform_packet<W: AsyncWrite + Unpin>(
     Some(())
 }
 
-/// Counts bytes a `Transform` added in `pending_bytes` like any queued packet, under
-/// the same `MAX_PENDING_BYTES` limit. `None` (and the connection closed) on overflow.
-fn reserve(len: usize, ctx: &WriterCtx) -> Option<usize> {
-    let new_bytes = ctx
-        .pending_bytes
+/// Counts bytes in `pending_bytes` under `MAX_PENDING_BYTES`. `None` (and the
+/// connection closed) on overflow.
+pub(super) fn reserve_bytes(
+    pending_bytes: &AtomicUsize,
+    close_token: &CancellationToken,
+    id: u64,
+    len: usize,
+) -> Option<usize> {
+    let new_bytes = pending_bytes
         .fetch_add(len, Ordering::AcqRel)
         .saturating_add(len);
     if new_bytes <= MAX_PENDING_BYTES {
         return Some(len);
     }
-    decrement_pending_bytes(&ctx.pending_bytes, len);
-    if !ctx.close_token.is_cancelled() {
+    decrement_pending_bytes(pending_bytes, len);
+    if !close_token.is_cancelled() {
         warn!(
             "Client {} outbound packet buffer overflow ({} bytes > {} bytes). Closing connection.",
-            ctx.id, new_bytes, MAX_PENDING_BYTES
+            id, new_bytes, MAX_PENDING_BYTES
         );
-        ctx.close_token.cancel();
+        close_token.cancel();
     }
     None
+}
+
+fn reserve(len: usize, ctx: &WriterCtx) -> Option<usize> {
+    reserve_bytes(&ctx.pending_bytes, &ctx.close_token, ctx.id, len)
 }
 
 /// A single oversized packet is framed alone.
