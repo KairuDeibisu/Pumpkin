@@ -1,0 +1,8 @@
+{
+  "type": "minecraft:function",
+  "environment": "minecraft:default",
+  "structure": "minecraft:empty",
+  "function": "pumpkin:repeated_food_consumption",
+  "max_ticks": 26000,
+  "setup_ticks": 0
+}
