@@ -604,6 +604,18 @@ pub struct PendingTransfer {
 }
 
 impl PendingTransfer {
+    pub(crate) const fn is_tracked(&self) -> bool {
+        matches!(self.outcome, Enqueued::Tracked(_))
+    }
+
+    pub(crate) fn finish_if_ready(self) -> Result<Option<(String, u16)>, Self> {
+        match self.outcome {
+            Enqueued::Dropped => Ok(None),
+            Enqueued::Queued => Ok(Some((self.host, self.port))),
+            Enqueued::Tracked(_) => Err(self),
+        }
+    }
+
     /// Returns the destination after the queued transfer survives packet cancellation.
     ///
     /// For a tracked Java transfer, this waits for the writer to frame the packet.

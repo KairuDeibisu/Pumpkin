@@ -47,11 +47,19 @@ fn transfer_players(
         .collect();
     // The synchronous command result counts admissions; feedback uses the writer's result.
     let queued = i32::try_from(pending.len()).unwrap_or(i32::MAX);
-    if !pending.is_empty() {
+    if pending.iter().any(|(_, transfer)| transfer.is_tracked()) {
         source
             .server()
             .runtime
             .spawn(report_transfers(source.clone(), pending));
+    } else if !pending.is_empty() {
+        let mut destinations = IndexMap::new();
+        for (player, transfer) in pending {
+            if let Ok(Some((hostname, port))) = transfer.finish_if_ready() {
+                record_transfer(source, &mut destinations, player, hostname, port);
+            }
+        }
+        send_transfer_feedback(source, destinations);
     }
     Ok(queued)
 }
@@ -59,20 +67,34 @@ fn transfer_players(
 async fn report_transfers(source: CommandSource, pending: Vec<(Arc<Player>, PendingTransfer)>) {
     let mut destinations = IndexMap::new();
     for (player, transfer) in pending {
-        let Some((hostname, port)) = transfer.finish().await else {
-            continue;
-        };
-
-        info!(
-            "[{}: Transferring {} to {hostname}:{port}]",
-            source.name, player.gameprofile.name
-        );
-        destinations
-            .entry((hostname, port))
-            .or_insert_with(Vec::new)
-            .push(player);
+        if let Some((hostname, port)) = transfer.finish().await {
+            record_transfer(&source, &mut destinations, player, hostname, port);
+        }
     }
+    send_transfer_feedback(&source, destinations);
+}
 
+fn record_transfer(
+    source: &CommandSource,
+    destinations: &mut IndexMap<(String, u16), Vec<Arc<Player>>>,
+    player: Arc<Player>,
+    hostname: String,
+    port: u16,
+) {
+    info!(
+        "[{}: Transferring {} to {hostname}:{port}]",
+        source.name, player.gameprofile.name
+    );
+    destinations
+        .entry((hostname, port))
+        .or_default()
+        .push(player);
+}
+
+fn send_transfer_feedback(
+    source: &CommandSource,
+    destinations: IndexMap<(String, u16), Vec<Arc<Player>>>,
+) {
     for ((hostname, port), players) in destinations {
         let (key, target) = if let [player] = players.as_slice() {
             (
