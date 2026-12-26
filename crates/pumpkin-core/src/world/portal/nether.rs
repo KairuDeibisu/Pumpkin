@@ -534,10 +534,14 @@ impl NetherPortal {
             .into_iter()
             .filter(|pos| world.get_block(pos) == &Block::NETHER_PORTAL)
             .min_by_key(|pos| {
+                let chunk = pos.chunk_position();
+                // Vanilla visits chunk X within each Z row and keeps the first tied POI.
                 (
                     pos.0
                         .squared_distance_to(target_pos.0.x, target_pos.0.y, target_pos.0.z),
                     pos.0.y,
+                    chunk.y,
+                    chunk.x,
                 )
             })?;
 
@@ -1013,6 +1017,27 @@ mod tests {
                     .insert(Vector2::new(x, z), ChunkData::empty_sync(x, z));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn equally_close_portals_use_vanilla_chunk_order() {
+        let server = TestServer::new();
+        let world = server.get_world_from_dimension(&Dimension::THE_NETHER);
+        load_empty_chunks(&world);
+        let west = BlockPos::new(-16, 64, 0);
+        let north = BlockPos::new(0, 64, -16);
+        NetherPortal::build_portal_frame(&world, west, HorizontalAxis::Z);
+        NetherPortal::build_portal_frame(&world, north, HorizontalAxis::X);
+
+        let found = NetherPortal::find_closest_portal_position(
+            &world,
+            BlockPos::new(0, 64, 0),
+            true,
+            &mut FxHashSet::default(),
+        )
+        .await;
+
+        assert_eq!(found, Some(north));
     }
 
     #[tokio::test]
